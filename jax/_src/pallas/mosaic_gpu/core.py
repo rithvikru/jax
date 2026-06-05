@@ -189,9 +189,11 @@ class MemorySpace(enum.Enum):
           raise ValueError("packed cannot be specified if layout is specified.")
         mgpu_layout = layout.to_mgpu()
     else:
-      if packed is not None or collective is not None or layout is not None:
-        raise ValueError("packed, collective and layout arguments are only supported for TMEM.")
-      mgpu_layout = None
+      if packed is not None or collective is not None:
+        raise ValueError("packed and collective arguments are only supported for TMEM.")
+      if layout is not None and self != MemorySpace.REGS:
+        raise ValueError("layout argument is only supported for TMEM and REGS.")
+      mgpu_layout = layout if self == MemorySpace.REGS else None
     return GPUMemoryRef(jax_core.ShapedArray(shape, dtype), memory_space=self,
                         transforms=transforms, layout=mgpu_layout,
                         collective=collective)
@@ -371,20 +373,33 @@ def kernel(
 class GPUMemoryRef(pallas_core.MemoryRef):
   transforms: Sequence[state_types.Transform] = ()
 
-  layout: tcgen05.TMEMLayout | None = dataclasses.field(default=None, kw_only=True)
+  layout: Any = dataclasses.field(default=None, kw_only=True)
   collective: bool | None = dataclasses.field(default=None, kw_only=True)
 
   def __post_init__(self):
     is_tmem = self.memory_space == MemorySpace.TMEM
-    assert (self.layout is not None) == is_tmem
-    assert (self.collective is not None) == is_tmem
-    assert not (self.transforms and is_tmem)
+    is_regs = self.memory_space == MemorySpace.REGS
+    if is_tmem:
+      assert self.layout is not None
+      assert self.collective is not None
+      assert not self.transforms
+    elif is_regs:
+      assert self.collective is None
+      assert not self.transforms
+    else:
+      assert self.layout is None
+      assert self.collective is None
 
   def get_ref_aval(self) -> _Ref:
     aval: Any = jax_core.ShapedArray(self.shape, self.dtype)
     if self.memory_space == MemorySpace.TMEM:
       aval = AbstractTMEMRef(
           aval, self.memory_space, self.layout, self.collective
+      )
+      physical_ref_aval = aval
+    elif self.memory_space == MemorySpace.REGS and self.layout is not None:
+      aval = AbstractREGSRef(
+          aval, self.memory_space, self.layout
       )
       physical_ref_aval = aval
     else:
@@ -1427,6 +1442,22 @@ class AbstractTMEMRef(state.AbstractRef):
         ref.inner_aval, ref.memory_space, self.layout, self.collective
     )
 
+class AbstractREGSRef(state.AbstractRef):
+  __slots__ = ["inner_aval", "memory_space", "layout"]
+
+  def __init__(self, inner_aval, memory_space, layout):
+    super().__init__(inner_aval, memory_space)
+    self.layout = layout
+
+  def __repr__(self) -> str:
+    return f"REGSRef{{{self.inner_aval.str_short()}, layout={self.layout}}}"
+
+  def update(self, inner_aval=None, memory_space=None, kind=None):
+    ref = super().update(inner_aval, memory_space, kind)
+    return AbstractREGSRef(
+        ref.inner_aval, ref.memory_space, self.layout
+    )
+
 
 _WARPGROUP_AXIS_NAME = object()
 
@@ -1698,6 +1729,10 @@ class Layout(SomeLayout, enum.Enum):
   # TODO(b/435159109): Remove this once LLVM regression is addressed.
   _WGMMA_ACC_32BIT = enum.auto()  # Temporarily exposed to work around LLVM bugs
 
+  MMA_LHS = enum.auto()
+  MMA_RHS = enum.auto()
+  MMA_ACC = enum.auto()
+
   def __call__(self, *args, **kwargs) -> ParameterizedLayout:
     return ParameterizedLayout(self, args, kwargs)
 
@@ -1756,6 +1791,18 @@ class Layout(SomeLayout, enum.Enum):
         )
       case Layout.TMA_INDICES:
         return mgpu.TMA_INDICES_LAYOUT
+      case Layout.MMA_LHS:
+        (dtype,) = args
+        element_type = mgpu_utils.dtype_to_ir_type(dtype)
+        return mgpu.MMALayouts(element_type).lhs
+      case Layout.MMA_RHS:
+        (dtype,) = args
+        element_type = mgpu_utils.dtype_to_ir_type(dtype)
+        return mgpu.MMALayouts(element_type).rhs
+      case Layout.MMA_ACC:
+        (dtype,) = args
+        element_type = mgpu_utils.dtype_to_ir_type(dtype)
+        return mgpu.MMALayouts(element_type).acc
 
 
 class TMEMLayout(enum.Enum):

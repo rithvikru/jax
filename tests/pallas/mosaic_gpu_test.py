@@ -4169,6 +4169,45 @@ class PallasCallSm90ATest(PallasSm90ATest):
     acc_ini = jnp.ones((64, 64), dtype=jnp.float16)
     np.testing.assert_array_equal(kernel(acc_ini), jnp.full((64, 64), 5, dtype=jnp.float16))
 
+  def test_mma(self):
+    self.skip_if_wg_semantics()
+    dtype = jnp.float16
+    m, n, k = 64, 8, 32
+
+    transforms = self.default_transforms(swizzle=64, dtype=dtype)
+
+    @functools.partial(
+        self.pallas_call,
+        out_shape=jax.ShapeDtypeStruct((m, n), jnp.float32),
+        in_specs=[
+            plgpu.BlockSpec((m, k), transforms=transforms),
+            plgpu.BlockSpec((n, k), transforms=transforms),
+        ],
+    )
+    def kernel(a_ref, b_ref, o_ref):
+      def body(acc_ref):
+        a_val = plgpu.load(a_ref, (), layout=plgpu.Layout.MMA_LHS(dtype))
+        b_val = plgpu.load(b_ref, (), layout=plgpu.Layout.MMA_RHS(dtype))
+        o_ref[...] = plgpu.mma(acc_ref[...], a_val, b_val)
+
+      pl.run_scoped(
+          body,
+          plgpu.REGS(
+              (m, n),
+              jnp.float32,
+              layout=plgpu.Layout.MMA_ACC(dtype),
+          ),
+      )
+
+    key1, key2 = jax.random.split(jax.random.key(0), 2)
+    a = jax.random.uniform(key1, shape=(m, k), dtype=dtype)
+    b = jax.random.uniform(key2, shape=(n, k), dtype=dtype)
+
+    res = kernel(a, b)
+    ref = jnp.dot(a.astype(jnp.float32), b.T.astype(jnp.float32))
+    np.testing.assert_allclose(res, ref, atol=1e-2, rtol=1e-2)
+
+
   @parameterized.product(lhs_transpose=[False, True], rhs_transpose=[False, True])
   def test_realistic_matmul(self, lhs_transpose, rhs_transpose):
     dtype = jnp.float16

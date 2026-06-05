@@ -3544,6 +3544,15 @@ def _run_scoped_lowering_rule(
         )
         input_refs.append(input_ref)
         should_discharge.append(False)
+      elif isinstance(aval, gpu_core.AbstractREGSRef):
+        dtype = mlir.dtype_to_ir_type(aval.dtype)
+        zero = _ir_constant(0, dtype)
+        mgpu_layout = aval.layout.to_mgpu() if aval.layout is not None else None
+        input_ref = mgpu.FragmentedArray.splat(
+            zero, aval.shape, layout=mgpu_layout
+        )
+        input_refs.append(input_ref)
+        should_discharge.append(True)
 
     if any(should_discharge):
       # We convert consts to args, because we only have ir.Values and
