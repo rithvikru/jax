@@ -1007,6 +1007,81 @@ class I8Type:
     return ir.IntegerType.get_signless(8)
 
 
+class MMATest(TestCase):
+
+  def setUp(self):
+    super().setUp()
+    if not jtu.is_cuda_compute_capability_equal("9.0"):
+      self.skipTest("Only works on GPU with capability sm90a")
+
+  def test_sync_mma_float(self):
+    dtype = jnp.float16
+    m, n, k = 64, 8, 32
+    swizzle = 32
+
+    in_mlir_dtype = utils.dtype_to_ir_type(dtype)
+    out_mlir_dtype = ir.F32Type.get()
+
+    layouts = mgpu.MMALayouts(in_mlir_dtype)
+    lhs_tiling = layouts.lhs.base_tile_shape
+    rhs_tiling = layouts.rhs.base_tile_shape
+
+    def kernel(ctx, lhs, rhs, out, scratch):
+      lhs_smem, rhs_smem, barriers = scratch
+
+      ctx.async_copy(
+          src_ref=lhs,
+          dst_ref=lhs_smem,
+          swizzle=swizzle,
+          gmem_transform=(mgpu.TileTransform(lhs_tiling),),
+          barrier=barriers[0],
+      )
+      ctx.async_copy(
+          src_ref=rhs,
+          dst_ref=rhs_smem,
+          swizzle=swizzle,
+          gmem_transform=(mgpu.TileTransform(rhs_tiling),),
+          barrier=barriers[1],
+      )
+      barriers[0].wait()
+      barriers[1].wait()
+
+      a_val = mgpu.FragmentedArray.load_tiled(
+          lhs_smem, layout=layouts.lhs, swizzle=swizzle
+      )
+      b_val = mgpu.FragmentedArray.load_tiled(
+          rhs_smem, layout=layouts.rhs, swizzle=swizzle
+      )
+
+      zero = arith.constant(out_mlir_dtype, 0.0)
+      acc_val = mgpu.FragmentedArray.splat(zero, (m, n), layout=layouts.acc)
+
+      res_val = mgpu.mma(acc_val, a_val, b_val)
+
+      res_val.store_untiled(out, optimized=False)
+
+    x = self.prng.uniform(-1, 1, (m, k)).astype(dtype)
+    y = self.prng.uniform(-1, 1, (n, k)).astype(dtype)
+
+    out_shape = jax.ShapeDtypeStruct((m, n), jnp.float32)
+
+    lhs_smem_shape = tile_shape((m, k), lhs_tiling)
+    rhs_smem_shape = tile_shape((n, k), rhs_tiling)
+
+    scratch_shape = [
+        jax.ShapeDtypeStruct(lhs_smem_shape, dtype),
+        jax.ShapeDtypeStruct(rhs_smem_shape, dtype),
+        mgpu.TMABarrier(2),
+    ]
+
+    res = mgpu.as_gpu_kernel(
+        kernel, (1, 1, 1), (128, 1, 1), (x, y), out_shape, scratch_shape
+    )(x, y)
+
+    ref = x.astype(np.float32) @ y.astype(np.float32).T
+    np.testing.assert_allclose(res, ref, atol=1e-2, rtol=1e-2)
+
+
 class WGMMATest(TestCase):
 
   def setUp(self):
